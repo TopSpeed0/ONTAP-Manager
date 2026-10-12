@@ -70,6 +70,7 @@ Key fields:
 | `SourceNetbiosAlias` | NetBIOS alias registered during CIFS create |
 | `DestinationDiscoveryMode` | Same as above, for destination domain |
 | `AutoRegisterSPN` | When true, registers missing alias HOST SPNs after a successful CIFS join using the configured domain credential; conflicts stop before share import. |
+| `ForceAdReplication` | Opt-in. Pushes the old domain's partition forest-wide (`repadmin /syncall … /e /P` equivalent) from an auto-discovered DC (parent PDC → parent DCs → subdomain PDC/DCs) over WinRM, so the join isn't blocked by GC replication lag. |
 
 ## Iron Rules — CIFS Domain Migration Order
 
@@ -79,6 +80,9 @@ These rules are **non-negotiable**. Violating the order causes RPC timeouts, sta
 
 ```
 1. EXPORT shares (backup before any destructive action)
+   └─ SPN PRE-CHECK (GC of the destination DC): HOST/<cifs> and alias SPNs may only be
+      owned by the source CIFS account or a same-name destination account — otherwise
+      abort BEFORE stopping CIFS
 2. DELETE CIFS while DNS still points to CURRENT domain
    ├─ ONTAP needs the current domain's DCs to cleanly leave AD
    └─ If DNS is changed first → RPC timeout → dirty leave → stale computer object
@@ -87,6 +91,9 @@ These rules are **non-negotiable**. Violating the order causes RPC timeouts, sta
    ├─ Clear source domain's preferred DCs
    └─ Set discovery-mode BEFORE creating CIFS (affects DC discovery during join)
 5. CREATE CIFS in destination domain
+   ├─ Remove stale source-domain computer account (LDAP)
+   ├─ WAIT until the destination DC's Global Catalog no longer shows the SPNs on the
+   │  deleted source account (-SpnReleaseTimeoutMinutes, default 60)
    ├─ Uses -DefaultSite, -NetbiosAlias, -OrganizationalUnit, -Force
    └─ Must happen AFTER DNS + PDC are configured for the new domain
 6. CONFIRM preferred DC (post-join verification)
@@ -106,7 +113,8 @@ These rules are **non-negotiable**. Violating the order causes RPC timeouts, sta
 3. RESTORE DNS to source domain servers
 4. CREATE CIFS in source domain
    ├─ Uses source site, OU, aliases from config
-   └─ If stale AD computer object exists → Remove-ADComputer first
+   ├─ If stale destination-domain computer object exists → delete it (LDAP)
+   └─ WAIT until the source DC's Global Catalog no longer shows its SPNs
 5. IMPORT shares from snapshot
 ```
 
@@ -121,6 +129,46 @@ or cannot register an SPN.
 With `AutoRegisterSPN` set to `false`, the script logs manual commands using
 duplicate-safe `SETSPN -S` syntax instead.
 
+SPN reads/writes and stale-account cleanup use plain LDAP (TCP 389) and the Global
+Catalog (TCP 3268), not AD Web Services (TCP 9389), so they work against DCs where
+9389 is firewalled.
+
+## "LDAP Error: A constraint violation occurred" on CIFS join
+
+```
+Failed to create the Active Directory machine account "<CIFS>". Reason: LDAP Error: A constraint violation occurred
+  [ 85] Created a machine account in the domain
+  [108] FAILURE: Could not modify account 'cn=<CIFS>,CN=Computers,...': Constraint violation
+```
+
+Not a credential or permission problem. AD enforces **forest-wide SPN uniqueness**.
+When the source and destination domains are in the same forest (e.g. child
+`SITE.CORP.LOCAL` → parent `CORP.LOCAL`), the short SPN `HOST/<CIFS>` is identical
+in both domains. ONTAP creates the account (step 85), then fails writing the SPNs
+(step 108) because the joining DC's Global Catalog still shows the **deleted**
+source-domain account owning `HOST/<CIFS>`. Cross-site GC replication can take
+15–180 minutes.
+
+The workflow now waits for the GC to release the SPNs before joining and logs a
+`repadmin /syncall <source DC> <source NC> /e /P /d` hint to push the deletion
+immediately.
+
+Set `ForceAdReplication: true` (GUI: *Force AD replication…*) to run that push
+automatically on the first conflict. No run host is configured: it is discovered at
+runtime (DC locator + LDAP, no ADWS) and tried over WinRM (TCP 5985) in this order:
+parent-domain PDC emulator → other parent DCs (PDC site first) → subdomain PDC →
+other subdomain DCs. The sync API is bound with the stored credential inside the
+WinRM session (no double-hop, no password on a command line). A credential-level
+failure skips to the next domain; unreachable replication partners are warnings.
+The GC poll alone decides when the join proceeds.
+
+Manual check:
+
+```powershell
+# Forest-wide owners as seen by the joining DC's GC (LDAP 3268)
+$s = [adsisearcher]::new([adsi]"GC://<dest DC IP>", '(servicePrincipalName=HOST/<CIFS>)'); $s.FindAll().Path
+```
+
 ### Why This Order?
 
 | Wrong Order | Failure Mode |
@@ -132,7 +180,9 @@ duplicate-safe `SETSPN -S` syntax instead.
 
 ### Stale AD Computer Objects
 
-If a previous attempt left a stale computer object in AD:
+The DomainMigration and Rollback modes remove a stale same-name computer object in
+the domain being left (via LDAP), then wait for its SPN release to replicate to the
+joining DC's Global Catalog. Manual equivalent if needed:
 
 ```powershell
 # Check if stale object exists
@@ -141,8 +191,6 @@ Get-ADComputer -Identity "<CifsServerName>" -Server "<DC>" -Credential $cred
 # Remove it (required before re-joining)
 Remove-ADComputer -Identity "<CifsServerName>" -Server "<DC>" -Credential $cred -Confirm:$false
 ```
-
-The script does NOT auto-remove stale AD objects — this requires explicit action.
 
 ## LDAP Signing Requirement (ADV190023)
 

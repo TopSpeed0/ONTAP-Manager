@@ -38,6 +38,8 @@
     "RequirePreflightApproval": true,
     "AutoRegisterSPN": false,
     "_comment_AutoRegisterSPN": "When true, automatically registers missing HOST SPNs after a CIFS domain join using the configured domain credential. The script checks SPN ownership first, equivalent to SETSPN -S, and stops before share import if an SPN conflicts or cannot be registered. When false, it logs SETSPN -S commands for manual execution. Skipped entirely if no NetBIOS aliases are configured.",
+    "ForceAdReplication": false,
+    "_comment_ForceAdReplication": "Opt-in. After the old-domain computer account is removed, push its domain partition to every DC in the forest (equivalent of 'repadmin /syncall <DC> <NC> /e /P /d') so the joining DC's Global Catalog releases the CIFS SPNs quickly. The run host is discovered at runtime over WinRM (TCP 5985): parent-domain PDC emulator, then other parent DCs, then subdomain PDC/DCs. Unreachable partners are warnings; the GC poll decides when the join proceeds.",
     "Preflight": {
       "Cluster": "cluster.fqdn",
       "Vserver": "SVM_NAME",

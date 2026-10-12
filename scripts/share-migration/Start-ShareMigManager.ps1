@@ -446,7 +446,8 @@ if (Test-Path $configPath) {
                             <TextBox Name="txtLogRoot" Width="400"/>
                         </StackPanel>
                         <CheckBox Name="chkRequirePreflight" Content="Require preflight approval before migration"/>
-                        <CheckBox Name="chkAutoRegisterSPN" Content="Auto-register SPNs for NetBIOS aliases" ToolTip="When checked, registers SPNs via Set-ADComputer using the configured domain credentials. When unchecked, logs SETSPN commands as warnings for manual execution. Only applies when NetBIOS aliases are configured."/>
+                        <CheckBox Name="chkAutoRegisterSPN" Content="Auto-register SPNs for NetBIOS aliases" ToolTip="When checked, registers alias HOST SPNs over LDAP using the configured domain credentials (SETSPN -S style ownership check). When unchecked, logs SETSPN commands as warnings for manual execution. Only applies when NetBIOS aliases are configured."/>
+                        <CheckBox Name="chkForceAdReplication" Content="Force AD replication after removing the old computer account" ToolTip="Opt-in. Equivalent of 'repadmin /syncall &lt;DC where the account was deleted&gt; &lt;its domain NC&gt; /e /P /d', run via WinRM on an auto-discovered DC: parent-domain PDC emulator, then other parent DCs, then subdomain PDC/DCs. Shortens the wait for the joining DC's Global Catalog to release the CIFS SPNs (forest-wide SPN uniqueness). Failures are warnings only."/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -778,6 +779,7 @@ function Load-ConfigToForm {
     $controls['txtLogRoot'].Text = "$($sm.LogRoot)"
     $controls['chkRequirePreflight'].IsChecked = [bool]$sm.RequirePreflightApproval
     $controls['chkAutoRegisterSPN'].IsChecked = [bool]$sm.AutoRegisterSPN
+    $controls['chkForceAdReplication'].IsChecked = [bool]$sm.ForceAdReplication
     $controls['txtSrcOU'].Text = "$($sm.SourceOrganizationalUnit)"
     $controls['txtSrcDnsDomains'].Text = if ($sm.SourceDnsDomains -is [array]) { $sm.SourceDnsDomains -join ', ' } else { "$($sm.SourceDnsDomains)" }
     $controls['txtSrcNetbios'].Text = "$($sm.SourceNetbiosAlias)"
@@ -887,6 +889,7 @@ function Build-ConfigFromForm {
             'LogRoot'                         = $controls['txtLogRoot'].Text
             'RequirePreflightApproval'        = [bool]$controls['chkRequirePreflight'].IsChecked
             'AutoRegisterSPN'                 = [bool]$controls['chkAutoRegisterSPN'].IsChecked
+            'ForceAdReplication'              = [bool]$controls['chkForceAdReplication'].IsChecked
             'Preflight'                       = [ordered]@{
                 'Cluster'   = $controls['cmbPfCluster'].Text
                 'Vserver'   = $controls['txtPfVserver'].Text
@@ -1704,10 +1707,14 @@ $controls['btnRun'].Add_Click({
         }
         catch {
             $syncHash.Error = $_.Exception.Message
+            # Keep only real script frames; drop the GUI runspace's "<No file>" wrapper frames
+            $stackText = (@("$($_.ScriptStackTrace)" -split "`r?`n") |
+                Where-Object { $_ -and $_ -notmatch '<No file>' } |
+                ForEach-Object { $_.Replace("$workspaceRoot\", '') }) -join "`r`n          "
             $syncHash.Console.Dispatcher.Invoke([Action]{
                 $syncHash.Console.AppendText("`r`n[ERROR] $($syncHash.Error)`r`n")
-                if ($_.ScriptStackTrace) {
-                    $syncHash.Console.AppendText("[STACK] $($_.ScriptStackTrace)`r`n")
+                if ($stackText) {
+                    $syncHash.Console.AppendText("[STACK] $stackText`r`n")
                 }
                 $syncHash.Console.ScrollToEnd()
             }, [System.Windows.Threading.DispatcherPriority]::Background)

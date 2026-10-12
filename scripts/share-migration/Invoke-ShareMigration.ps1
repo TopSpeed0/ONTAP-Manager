@@ -36,7 +36,11 @@ param(
     [string]$Target = 'Both',
 
     [switch]$ApprovePreflight,
-    [switch]$Force
+    [switch]$Force,
+
+    # Max wait for the joining DC's Global Catalog to stop reporting the CIFS SPNs on another object
+    [ValidateRange(0, 1440)]
+    [int]$SpnReleaseTimeoutMinutes = 60
 )
 
 $ErrorActionPreference = 'Stop'
@@ -304,8 +308,29 @@ function Start-ShareMigCifs {
     if ($DefaultSiteName)    { $params['DefaultSite']        = $DefaultSiteName }
     if ($NetbiosAliases)     { $params['NetbiosAlias']       = $NetbiosAliases }
 
-    Add-NcCifsServer @params
+    Add-NcCifsServer @params | Out-Null
     Write-ShareMigLog "CIFS server '$CifsServerName' joined domain $Domain on $Vserver$siteInfo" 'PASS'
+}
+
+function Resolve-ShareMigJoinIdentity {
+    <#
+    .SYNOPSIS
+        CIFS server name and NetBIOS aliases used when joining a pair's destination SVM.
+    #>
+    param(
+        [Parameter(Mandatory)] $Pair,
+        $ExportedPair,
+        [string]$FallbackAlias
+    )
+    $exportedName = if ($ExportedPair -and $ExportedPair.CifsServerName) { [string]$ExportedPair.CifsServerName } else { $null }
+    $cifsName = if ($Pair.DestinationCifsServerName) { [string]$Pair.DestinationCifsServerName } elseif ($exportedName) { $exportedName } else { [string]$Pair.DestinationVserver }
+    $aliases = @($ExportedPair.NetbiosAliases | Where-Object { $_ })
+    if ($aliases.Count -eq 0 -and $FallbackAlias) { $aliases = @($FallbackAlias) }
+    return [pscustomobject]@{
+        CifsName       = $cifsName
+        Aliases        = $aliases
+        SourceCifsName = if ($exportedName) { $exportedName } else { $cifsName }
+    }
 }
 
 function Set-ShareMigDns {
@@ -491,10 +516,379 @@ function Test-DomainComputerPermission {
     }
 }
 
+# --- LDAP helpers (TCP 389 / GC 3268). These avoid AD Web Services (TCP 9389), which is
+# --- often firewalled to remote DCs while plain LDAP is open.
+
+function ConvertTo-ShareMigLdapFilterValue {
+    param([Parameter(Mandatory)] [string]$Value)
+    return ($Value -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29' -replace "`0", '\00')
+}
+
+function ConvertTo-ShareMigDomainDn {
+    param([Parameter(Mandatory)] [string]$Domain)
+    return (($Domain.Trim().Trim('.') -split '\.') | Where-Object { $_ } | ForEach-Object { "DC=$_" }) -join ','
+}
+
+function Get-ShareMigDnDomain {
+    # 'CN=X,CN=Computers,DC=SYB,DC=corp,DC=local' -> 'DC=SYB,DC=corp,DC=local'
+    param([string]$DistinguishedName)
+    if (-not $DistinguishedName) { return '' }
+    $idx = $DistinguishedName.IndexOf(',DC=', [System.StringComparison]::OrdinalIgnoreCase)
+    if ($idx -lt 0) { return '' }
+    return $DistinguishedName.Substring($idx + 1)
+}
+
+function New-ShareMigDirectoryEntry {
+    param(
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [pscredential]$Credential
+    )
+    return [System.DirectoryServices.DirectoryEntry]::new($Path, $Credential.UserName, $Credential.GetNetworkCredential().Password, [System.DirectoryServices.AuthenticationTypes]::Secure)
+}
+
+function Get-ShareMigDcHostName {
+    # Best-effort DNS host name of a DC (for log hints); returns the input on failure.
+    param([Parameter(Mandatory)] [string]$DomainController, [Parameter(Mandatory)] [pscredential]$Credential)
+    $entry = $null
+    try {
+        $entry = New-ShareMigDirectoryEntry -Path "LDAP://$DomainController/RootDSE" -Credential $Credential
+        $name = [string]$entry.Properties['dnsHostName'].Value
+        if ($name) { return $name }
+    } catch { } finally { if ($entry) { $entry.Dispose() } }
+    return $DomainController
+}
+
+function Get-ShareMigAdComputerLdap {
+    <#
+    .SYNOPSIS
+        Find a computer account by name in one domain via LDAP. Returns $null when not found.
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string]$Domain,
+        [Parameter(Mandatory)] [string]$Name,
+        [Parameter(Mandatory)] [pscredential]$Credential
+    )
+    $sam = if ($Name.EndsWith('$')) { $Name } else { "$Name`$" }
+    $root = New-ShareMigDirectoryEntry -Path "LDAP://$DomainController/$(ConvertTo-ShareMigDomainDn -Domain $Domain)" -Credential $Credential
+    $searcher = [System.DirectoryServices.DirectorySearcher]::new($root, "(&(objectCategory=computer)(sAMAccountName=$(ConvertTo-ShareMigLdapFilterValue -Value $sam)))")
+    foreach ($prop in 'distinguishedName', 'sAMAccountName', 'servicePrincipalName') { [void]$searcher.PropertiesToLoad.Add($prop) }
+    try {
+        $result = $searcher.FindOne()
+        if (-not $result) { return $null }
+        return [pscustomobject]@{
+            DistinguishedName    = [string]$result.Properties['distinguishedname'][0]
+            SamAccountName       = [string]$result.Properties['samaccountname'][0]
+            servicePrincipalName = @($result.Properties['serviceprincipalname'] | ForEach-Object { [string]$_ })
+        }
+    } finally {
+        $searcher.Dispose()
+        $root.Dispose()
+    }
+}
+
+function Remove-ShareMigAdComputerLdap {
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string]$DistinguishedName,
+        [Parameter(Mandatory)] [pscredential]$Credential
+    )
+    $entry = New-ShareMigDirectoryEntry -Path "LDAP://$DomainController/$($DistinguishedName -replace '/', '\/')" -Credential $Credential
+    try { $entry.DeleteTree() } finally { $entry.Dispose() }
+}
+
+function Add-ShareMigSpnLdap {
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string]$DistinguishedName,
+        [Parameter(Mandatory)] [string]$Spn,
+        [Parameter(Mandatory)] [pscredential]$Credential
+    )
+    $entry = New-ShareMigDirectoryEntry -Path "LDAP://$DomainController/$($DistinguishedName -replace '/', '\/')" -Credential $Credential
+    try {
+        [void]$entry.Properties['servicePrincipalName'].Add($Spn)
+        $entry.CommitChanges()
+    } finally { $entry.Dispose() }
+}
+
+function Find-ShareMigSpnOwners {
+    <#
+    .SYNOPSIS
+        Forest-wide SPN owner lookup through the Global Catalog of the given DC.
+        Returns one object per (SPN, owner) pair.
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string[]]$Spns,
+        [Parameter(Mandatory)] [pscredential]$Credential
+    )
+    $wanted = @($Spns | Where-Object { $_ } | Sort-Object -Unique)
+    if ($wanted.Count -eq 0) { return @() }
+    $clauses = ($wanted | ForEach-Object { "(servicePrincipalName=$(ConvertTo-ShareMigLdapFilterValue -Value $_))" }) -join ''
+    $root = New-ShareMigDirectoryEntry -Path "GC://$DomainController" -Credential $Credential
+    $searcher = [System.DirectoryServices.DirectorySearcher]::new($root, "(|$clauses)")
+    $searcher.PageSize = 200
+    foreach ($prop in 'distinguishedName', 'sAMAccountName', 'servicePrincipalName') { [void]$searcher.PropertiesToLoad.Add($prop) }
+    $results = $null
+    try {
+        $results = $searcher.FindAll()
+        foreach ($result in $results) {
+            $owned = @($result.Properties['serviceprincipalname'] | ForEach-Object { [string]$_ })
+            foreach ($spn in $wanted) {
+                if ($owned | Where-Object { $_ -ieq $spn }) {
+                    [pscustomobject]@{
+                        Spn               = $spn
+                        DistinguishedName = [string]$result.Properties['distinguishedname'][0]
+                        SamAccountName    = [string]$result.Properties['samaccountname'][0]
+                    }
+                }
+            }
+        }
+    } finally {
+        if ($results) { $results.Dispose() }
+        $searcher.Dispose()
+        $root.Dispose()
+    }
+}
+
+function Get-ShareMigCifsSpns {
+    # HOST SPNs ONTAP (CIFS name) and AutoRegisterSPN (aliases) will write for a join.
+    param([string[]]$Names, [Parameter(Mandatory)] [string]$Domain)
+    foreach ($name in @($Names | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)) {
+        "HOST/$name"
+        "HOST/$name.$Domain"
+    }
+}
+
+function Get-ShareMigSpnConflicts {
+    <#
+    .SYNOPSIS
+        Return GC SPN owners that are not one of the allowed accounts.
+        AllowedAccounts entries use 'Name@domain.fqdn' (the computer account that may keep/reuse the SPN).
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string[]]$Spns,
+        [Parameter(Mandatory)] [pscredential]$Credential,
+        [string[]]$AllowedAccounts
+    )
+    $allowed = foreach ($account in @($AllowedAccounts | Where-Object { $_ })) {
+        $name, $domain = $account -split '@', 2
+        [pscustomobject]@{ Sam = "$($name.TrimEnd('$'))`$"; DomainDn = (ConvertTo-ShareMigDomainDn -Domain $domain) }
+    }
+    return @(Find-ShareMigSpnOwners -DomainController $DomainController -Spns $Spns -Credential $Credential | Where-Object {
+        $owner = $_
+        $ownerDomainDn = Get-ShareMigDnDomain -DistinguishedName $owner.DistinguishedName
+        -not ($allowed | Where-Object { $_.Sam -ieq $owner.SamAccountName -and $_.DomainDn -ieq $ownerDomainDn })
+    })
+}
+
+function Format-ShareMigSpnConflicts {
+    param([object[]]$Conflicts)
+    return (@($Conflicts) | Group-Object DistinguishedName | ForEach-Object { "$($_.Name) [$((@($_.Group.Spn) | Sort-Object -Unique) -join ', ')]" }) -join '; '
+}
+
+function Test-ShareMigTcpPort {
+    param([Parameter(Mandatory)] [string]$HostName, [Parameter(Mandatory)] [int]$Port, [int]$TimeoutMs = 2000)
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try { return ($client.ConnectAsync($HostName, $Port).Wait($TimeoutMs) -and $client.Connected) }
+    catch { return $false }
+    finally { $client.Dispose() }
+}
+
+function Get-ShareMigReplicationHostCandidates {
+    <#
+    .SYNOPSIS
+        Discover, at runtime, which DCs may run the forest replication push (no hard-coded hosts, no ADWS).
+        Order: parent domain PDC emulator -> other parent DCs (PDC site first) -> subdomain PDC -> other subdomain DCs.
+    #>
+    param([Parameter(Mandatory)] [hashtable]$DomainCredentials)   # domain FQDN -> pscredential
+
+    # Fewer labels = parent (corp.local before child.corp.local)
+    foreach ($domainName in @($DomainCredentials.Keys | Sort-Object { ($_ -split '\.').Count }, { $_ })) {
+        $cred = $DomainCredentials[$domainName]
+        $domain = $null
+        try {
+            $ctx = [System.DirectoryServices.ActiveDirectory.DirectoryContext]::new('Domain', $domainName, $cred.UserName, $cred.GetNetworkCredential().Password)
+            $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetDomain($ctx)
+            $pdcName = $null
+            $pdcSite = $null
+            try {
+                $pdc = $domain.PdcRoleOwner
+                $pdcName = $pdc.Name
+                $pdcSite = $pdc.SiteName
+                [pscustomobject]@{ HostName = $pdcName; Domain = $domainName; Role = 'PDC emulator'; Credential = $cred }
+            } catch {
+                Write-ShareMigLog "Could not resolve the PDC emulator of ${domainName}: $($_.Exception.Message)" 'WARN'
+            }
+            $others = @($domain.DomainControllers | Where-Object { $_.Name -ne $pdcName } |
+                Sort-Object @{ Expression = { $_.SiteName -ne $pdcSite } }, Name)
+            foreach ($dc in $others) {
+                [pscustomobject]@{ HostName = $dc.Name; Domain = $domainName; Role = "DC ($($dc.SiteName))"; Credential = $cred }
+            }
+        } catch {
+            Write-ShareMigLog "Could not discover domain controllers for ${domainName}: $($_.Exception.Message)" 'WARN'
+        } finally {
+            if ($domain) { $domain.Dispose() }
+        }
+    }
+}
+
+function Invoke-ShareMigAdReplicationPush {
+    <#
+    .SYNOPSIS
+        Push one naming context outward from the DC where a change was made to every DC in the forest.
+        Equivalent of: repadmin /syncall <SourceDsa> <NamingContext> /e /P /d
+    .DESCRIPTION
+        Runs inside a WinRM session on an auto-discovered DC (see Get-ShareMigReplicationHostCandidates).
+        The DsReplicaSyncAll API is bound with the stored credential inside that session, so the
+        WinRM double-hop restriction does not apply and no password appears on a command line.
+        Best-effort: unreachable partners are logged as warnings; returns $true if the push ran anywhere.
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$SourceDsa,
+        [Parameter(Mandatory)] [string]$NamingContext,
+        [Parameter(Mandatory)] [hashtable]$DomainCredentials
+    )
+
+    $syncAll = {
+        param($dsa, $nc, $user, $pass)
+        Add-Type -AssemblyName System.DirectoryServices
+        $errors = @()
+        $fatal = $null
+        $dc = $null
+        try {
+            $ctx = [System.DirectoryServices.ActiveDirectory.DirectoryContext]::new('DirectoryServer', $dsa, $user, $pass)
+            $dc = [System.DirectoryServices.ActiveDirectory.DomainController]::GetDomainController($ctx)
+            $dc.SyncReplicaFromAllServers($nc, [System.DirectoryServices.ActiveDirectory.SyncFromAllServersOptions]'CrossSite, PushChangeOutward')
+        } catch {
+            $ex = $_.Exception
+            while ($ex -and -not $ex.PSObject.Properties['ErrorInformation']) { $ex = $ex.InnerException }
+            if ($ex -and @($ex.ErrorInformation).Count -gt 0) {
+                $errors = @($ex.ErrorInformation | ForEach-Object { "$($_.SourceServer) -> $($_.TargetServer): $($_.ErrorMessage)" })
+            } else {
+                $fatal = $_.Exception.Message
+            }
+        } finally {
+            if ($dc) { $dc.Dispose() }
+        }
+        [pscustomobject]@{ RunHost = $env:COMPUTERNAME; Errors = $errors; Fatal = $fatal }
+    }
+
+    $candidates = @(Get-ShareMigReplicationHostCandidates -DomainCredentials $DomainCredentials)
+    if ($candidates.Count -eq 0) {
+        Write-ShareMigLog "AD replication push skipped: no domain controllers discovered" 'WARN'
+        return $false
+    }
+
+    $skipDomains = @{}
+    foreach ($candidate in $candidates) {
+        if ($skipDomains.ContainsKey($candidate.Domain)) { continue }
+        if (-not (Test-ShareMigTcpPort -HostName $candidate.HostName -Port 5985)) {
+            Write-ShareMigLog "Replication run host $($candidate.HostName) [$($candidate.Role)]: WinRM (5985) unreachable — trying next DC" 'WARN'
+            continue
+        }
+
+        Write-ShareMigLog "Forcing AD replication on $($candidate.HostName) [$($candidate.Role), $($candidate.Domain)]: repadmin /syncall $SourceDsa $NamingContext /e /P /d (equivalent)" 'INFO'
+        try {
+            $result = Invoke-Command -ComputerName $candidate.HostName -Credential $candidate.Credential -ErrorAction Stop `
+                -ScriptBlock $syncAll -ArgumentList $SourceDsa, $NamingContext, $candidate.Credential.UserName, $candidate.Credential.GetNetworkCredential().Password
+        } catch {
+            Write-ShareMigLog "Replication run host $($candidate.HostName) failed (WinRM): $($_.Exception.Message) — trying next DC" 'WARN'
+            continue
+        }
+
+        if ($result.Fatal) {
+            # Bind/permission failures are credential-level: other DCs of the same domain would fail the same way
+            Write-ShareMigLog "Replication push from $($candidate.HostName) failed: $($result.Fatal) — falling back to the next domain" 'WARN'
+            $skipDomains[$candidate.Domain] = $true
+            continue
+        }
+
+        foreach ($partnerError in @($result.Errors)) {
+            Write-ShareMigLog "Replication partner error (ignored): $partnerError" 'WARN'
+        }
+        Write-ShareMigLog "AD replication push completed from $($candidate.HostName) ($(@($result.Errors).Count) partner error(s) ignored)" 'PASS'
+        return $true
+    }
+
+    Write-ShareMigLog "AD replication push could not run on any discovered DC — continuing to wait for scheduled replication" 'WARN'
+    return $false
+}
+
+function Wait-ShareMigSpnRelease {
+    <#
+    .SYNOPSIS
+        Wait until the joining DC's Global Catalog no longer shows the CIFS SPNs on another object.
+    .DESCRIPTION
+        AD enforces forest-wide SPN uniqueness. A computer account deleted in another domain of the
+        same forest keeps blocking HOST/<name> until its deletion replicates to the GC the joining DC
+        checks; until then ONTAP fails with "LDAP Error: A constraint violation occurred ... Could
+        not modify account".
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$DomainController,
+        [Parameter(Mandatory)] [string]$CifsServerName,
+        [string[]]$Aliases,
+        [Parameter(Mandatory)] [string]$Domain,
+        [Parameter(Mandatory)] [pscredential]$Credential,
+        [int]$TimeoutMinutes = 60,
+        [int]$PollSeconds = 30,
+        [string]$ReplicationHint,
+        # @{ SourceDsa; NamingContext; DomainCredentials } — when set, forces replication once on the first conflict
+        [hashtable]$ReplicationPush
+    )
+
+    $spns = @(Get-ShareMigCifsSpns -Names (@($CifsServerName) + @($Aliases)) -Domain $Domain)
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $hintLogged = $false
+    $pushAttempted = $false
+    Write-ShareMigLog "Checking GC $DomainController for forest-wide owners of: $($spns -join ', ')" 'INFO'
+
+    while ($true) {
+        $queryError = $null
+        try {
+            $conflicts = @(Get-ShareMigSpnConflicts -DomainController $DomainController -Spns $spns -Credential $Credential -AllowedAccounts "$CifsServerName@$Domain")
+        } catch {
+            $queryError = $_.Exception.Message
+            $conflicts = @()
+        }
+
+        if (-not $queryError -and $conflicts.Count -eq 0) {
+            Write-ShareMigLog "No conflicting SPN owners on GC $DomainController — safe to join '$CifsServerName' to $Domain" 'PASS'
+            return
+        }
+
+        $detail = if ($queryError) { "GC query failed: $queryError" } else { "still owned by $(Format-ShareMigSpnConflicts -Conflicts $conflicts)" }
+
+        if ($ReplicationPush -and -not $pushAttempted -and -not $queryError) {
+            $pushAttempted = $true
+            Write-ShareMigLog "SPNs $detail — forcing AD replication" 'WARN'
+            try {
+                [void](Invoke-ShareMigAdReplicationPush @ReplicationPush)
+            } catch {
+                Write-ShareMigLog "AD replication push error (ignored): $($_.Exception.Message)" 'WARN'
+            }
+            continue
+        }
+
+        if ((Get-Date) -ge $deadline) {
+            throw "SPNs for '$CifsServerName' are not free on GC $DomainController after $TimeoutMinutes minute(s): $detail. The domain join would fail with 'constraint violation'. Wait for AD replication (or force it) and retry, or remove the conflicting SPNs."
+        }
+        Write-ShareMigLog "Waiting for AD replication — $detail (next check in ${PollSeconds}s, timeout $($deadline.ToString('HH:mm:ss')))" 'WARN'
+        if ($ReplicationHint -and -not $hintLogged) {
+            Write-ShareMigLog "To speed this up, force replication: $ReplicationHint" 'INFO'
+            $hintLogged = $true
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
 function Register-ShareMigAliasSpns {
     <#
     .SYNOPSIS
         Register missing HOST SPNs for CIFS NetBIOS aliases with SETSPN -S-style ownership checks.
+        Uses LDAP/GC directly (no AD Web Services dependency).
     #>
     param(
         [Parameter(Mandatory)] [string]$CifsServerName,
@@ -512,7 +906,8 @@ function Register-ShareMigAliasSpns {
     $failed = 0
 
     try {
-        $adComputer = Get-ADComputer -Identity $CifsServerName -Server $DomainController -Credential $Credential -Properties servicePrincipalName -ErrorAction Stop
+        $adComputer = Get-ShareMigAdComputerLdap -DomainController $DomainController -Domain $Domain -Name $CifsServerName -Credential $Credential
+        if (-not $adComputer) { throw "computer account '$CifsServerName' not found in $Domain (DC: $DomainController)" }
     } catch {
         Write-ShareMigLog "${prefix}Could not read AD computer '$CifsServerName' for SPN registration: $($_.Exception.Message)" 'ERROR'
         return [pscustomobject]@{
@@ -540,7 +935,8 @@ function Register-ShareMigAliasSpns {
         }
 
         try {
-            $spnOwners = @(Get-ADObject -LDAPFilter "(servicePrincipalName=$spn)" -Server $DomainController -Credential $Credential -Properties distinguishedName -ErrorAction Stop)
+            # GC lookup: SPN uniqueness is enforced forest-wide
+            $spnOwners = @(Find-ShareMigSpnOwners -DomainController $DomainController -Spns @($spn) -Credential $Credential)
         } catch {
             Write-ShareMigLog "${prefix}Could not check SPN ownership for ${spn}: $($_.Exception.Message)" 'ERROR'
             $failed++
@@ -577,7 +973,7 @@ function Register-ShareMigAliasSpns {
 
     foreach ($spn in $spnsToRegister) {
         try {
-            Set-ADComputer -Identity $targetDistinguishedName -Add @{ servicePrincipalName = $spn } -Server $DomainController -Credential $Credential -ErrorAction Stop
+            Add-ShareMigSpnLdap -DomainController $DomainController -DistinguishedName $targetDistinguishedName -Spn $spn -Credential $Credential
             Write-ShareMigLog "${prefix}SPN registered: $spn -> $CifsServerName (DC: $DomainController)" 'PASS'
             $existingSpns += $spn
             $registered++
@@ -684,6 +1080,22 @@ function Test-ShareMigAdConnection {
     $dc = $PreferredController
     if ([string]::IsNullOrWhiteSpace($dc)) {
         $dc = (Get-ADDomainController -Discover -DomainName $Domain -Credential $Credential -ErrorAction Stop).HostName
+    }
+    elseif (-not (Test-ShareMigTcpPort -HostName $dc -Port 9389)) {
+        # AD cmdlets need AD Web Services (TCP 9389). Fall back to a discovered DC of the same domain.
+        $fallback = @(Get-ShareMigReplicationHostCandidates -DomainCredentials @{ $Domain = $Credential }) |
+            Where-Object { Test-ShareMigTcpPort -HostName $_.HostName -Port 9389 } | Select-Object -First 1
+        if (-not $fallback) {
+            throw "AD Web Services (TCP 9389) is unreachable on $dc and on every discovered DC of $Domain"
+        }
+        $note = " ($($fallback.Role); $dc has no AD Web Services)"
+        if ($script:ShareMigLogFile) {
+            Write-ShareMigLog "AD DC for group operations in ${Domain}: $($fallback.HostName)$note" 'INFO'
+        } else {
+            # Startup call: the log header prints this once the log file exists
+            $script:ShareMigAdDcNote = $note
+        }
+        $dc = $fallback.HostName
     }
 
     $null = Get-ADDomain -Server $dc -Credential $Credential -ErrorAction Stop
@@ -1120,9 +1532,13 @@ function Import-ShareMigration {
         [Parameter(Mandatory)] $Config,
         [Parameter(Mandatory)] [string]$WorkspaceRoot,
         [string]$DomainControllerName,
-        [pscredential]$DomainCredential
+        [pscredential]$DomainCredential,
+        # Workflow modes pass this explicitly; Import/Sync fall back to the -Target parameter.
+        [ValidateSet('Source', 'Destination', 'Both')]
+        [string]$ImportTarget = $Target
     )
 
+    $Target = $ImportTarget
     $snapshot = Get-Content -LiteralPath $SnapshotFile -Raw | ConvertFrom-Json
     $groupPrefix = $Config.ShareMigration.GroupNamePrefix
     if ($Target -eq 'Both') {
@@ -1260,7 +1676,11 @@ function Test-ShareMigPreflight {
             Write-ShareMigLog "Applied preflight ACL '$($preflight.GroupName)'" 'PASS'
         }
         catch {
-            Write-ShareMigLog "Preflight ACL may already exist: $($_.Exception.Message)" 'WARN'
+            if ($_.Exception.Message -match 'duplicate entry') {
+                Write-ShareMigLog "Preflight ACL '$($preflight.GroupName)' already applied" 'PASS'
+            } else {
+                Write-ShareMigLog "Preflight ACL '$($preflight.GroupName)' failed: $($_.Exception.Message)" 'WARN'
+            }
         }
     }
 
@@ -1327,6 +1747,7 @@ Write-ShareMigLog "Config: $($ShareMigrationConfigPath ?? (Join-Path $workspaceR
 Write-ShareMigLog "Log file: $script:ShareMigLogFile" 'INFO'
 Write-ShareMigLog "DFS handling: $(if (Test-ShareMigSkipDFS -Config $shareMigConfig) { 'skipped' } else { 'enabled' })" 'INFO'
 Write-ShareMigLog "Group creation: $(if ($skipGroups) { 'skipped (replay as-is)' } else { 'enabled' })" 'INFO'
+if ($resolvedDc) { Write-ShareMigLog "AD DC for group operations: $resolvedDc$($script:ShareMigAdDcNote)" 'INFO' }
 
 switch ($Mode) {
     'Preflight' {
@@ -1437,6 +1858,27 @@ switch ($Mode) {
         $exported | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $SnapshotPath
         Write-ShareMigLog "Export complete: $SnapshotPath" 'PASS'
 
+        # --- Pre-flight: forest-wide SPN conflicts (before any outage) ---
+        # Only the source CIFS account (removed during the migration) and a same-name account in the
+        # destination domain (reused by ONTAP) may own the SPNs; anything else would make the join fail.
+        $destSpnGc   = if (@($shareMigConfig.ShareMigration.DestinationDomainController)[0]) { @($shareMigConfig.ShareMigration.DestinationDomainController)[0] } else { $destDomain }
+        $destAdCred  = [pscredential]::new($destCredUser, (ConvertTo-SecureString $destDomainPass -AsPlainText -Force))
+        Write-ShareMigLog "--- Pre-flight: Checking forest-wide SPN conflicts (GC: $destSpnGc) ---" 'INFO'
+        foreach ($pair in $shareMigConfig.ShareMigration.Pairs) {
+            $exportedPair = $exported.Pairs | Where-Object { $_.PairName -eq $pair.Name } | Select-Object -First 1
+            $joinId = Resolve-ShareMigJoinIdentity -Pair $pair -ExportedPair $exportedPair -FallbackAlias $shareMigConfig.ShareMigration.DestinationNetbiosAlias
+            $spnList = @(Get-ShareMigCifsSpns -Names (@($joinId.CifsName) + @($joinId.Aliases)) -Domain $destDomain)
+            try {
+                $spnConflicts = @(Get-ShareMigSpnConflicts -DomainController $destSpnGc -Spns $spnList -Credential $destAdCred -AllowedAccounts @("$($joinId.SourceCifsName)@$srcDomain", "$($joinId.CifsName)@$destDomain"))
+            } catch {
+                throw "SPN pre-check could not query GC $destSpnGc (LDAP 3268): $($_.Exception.Message)"
+            }
+            if ($spnConflicts.Count -gt 0) {
+                throw "SPN pre-check FAILED for '$($joinId.CifsName)' — SPNs owned by other objects: $(Format-ShareMigSpnConflicts -Conflicts $spnConflicts). Remove them (setspn -D) before migrating. CIFS was NOT stopped."
+            }
+            Write-ShareMigLog "SPN pre-check PASSED for '$($joinId.CifsName)' ($($spnList -join ', '))" 'PASS'
+        }
+
         # --- Step 2/7: Stop CIFS (leave source domain — DNS still points to source DCs) ---
         Write-ShareMigLog "--- Step 2/7: Stopping CIFS (leaving $srcDomain) ---" 'INFO'
         foreach ($pair in $shareMigConfig.ShareMigration.Pairs) {
@@ -1462,7 +1904,7 @@ switch ($Mode) {
                 $vserver = $pair.DestinationVserver
                 if ($PSCmdlet.ShouldProcess("$($destCluster.cluster)/$vserver", "Update DNS to $($destDnsServers -join ', ')")) {
                     try {
-                        Set-ShareMigDns -cluster $destCluster.cluster -Vserver $vserver -NameServers $destDnsServers -Domains $destDnsDomains
+                        Set-ShareMigDns -cluster $destCluster.cluster -Vserver $vserver -NameServers $destDnsServers -Domains $destDnsDomains | Out-Null
                     } catch {
                         Write-ShareMigLog "DNS update FAILED on $vserver — $($_.Exception.Message)" 'ERROR'
                         throw
@@ -1536,49 +1978,67 @@ switch ($Mode) {
         foreach ($pair in $shareMigConfig.ShareMigration.Pairs) {
             $destCluster = Resolve-ClusterEntry -ClusterName $pair.DestinationCluster -ClusterList $global:ONTAP_Clusters
             $vserver = $pair.DestinationVserver
-            # Determine CIFS server name — use config or keep existing
+            # CIFS name: config → snapshot → vserver; aliases: snapshot → config DestinationNetbiosAlias
             $exportedPair = $exported.Pairs | Where-Object { $_.PairName -eq $pair.Name } | Select-Object -First 1
-            $cifsName = if ($pair.DestinationCifsServerName) { $pair.DestinationCifsServerName } else {
-                if ($exportedPair -and $exportedPair.CifsServerName) { $exportedPair.CifsServerName } else { $vserver }
-            }
+            $joinId   = Resolve-ShareMigJoinIdentity -Pair $pair -ExportedPair $exportedPair -FallbackAlias $shareMigConfig.ShareMigration.DestinationNetbiosAlias
+            $cifsName = $joinId.CifsName
+            $aliases  = @($joinId.Aliases)
 
             # --- Pre-check: Remove stale machine account from source domain ---
-            # If a trust exists between domains, a leftover computer object in the source
-            # domain can cause "constraint violation" when creating it in the destination domain.
+            # A leftover source-domain account keeps HOST/<name> SPNs, and SPN uniqueness is
+            # forest-wide ("constraint violation" on join). LDAP is used so ADWS (9389) is not needed.
             $srcDc_mg   = @($shareMigConfig.ShareMigration.SourceDomainController)[0]
-            $srcSec_mg  = ConvertTo-SecureString $srcDomainPass -AsPlainText -Force
-            $srcCred_mg = [pscredential]::new($srcCredUser, $srcSec_mg)
+            $srcCred_mg = [pscredential]::new($srcCredUser, (ConvertTo-SecureString $srcDomainPass -AsPlainText -Force))
+            $srcDcHost_mg = Get-ShareMigDcHostName -DomainController $srcDc_mg -Credential $srcCred_mg
 
-            try {
-                $staleAccount = Get-ADComputer -Identity $cifsName -Server $srcDc_mg -Credential $srcCred_mg -ErrorAction Stop
-            } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
-                $staleAccount = $null
-            } catch {
-                Write-ShareMigLog "Could not query source domain for stale machine account '$cifsName': $($_.Exception.Message)" 'WARN'
-                $staleAccount = $null
+            foreach ($staleName in @(@($joinId.SourceCifsName, $cifsName) | Sort-Object -Unique)) {
+                try {
+                    $staleAccount = Get-ShareMigAdComputerLdap -DomainController $srcDc_mg -Domain $srcDomain -Name $staleName -Credential $srcCred_mg
+                } catch {
+                    Write-ShareMigLog "Could not query source domain for stale machine account '$staleName': $($_.Exception.Message)" 'WARN'
+                    $staleAccount = $null
+                }
+
+                if ($staleAccount -and -not $PSCmdlet.ShouldProcess("$srcDomain/$($staleAccount.DistinguishedName)", 'Remove stale source machine account')) {
+                    continue
+                }
+                if ($staleAccount) {
+                    Write-ShareMigLog "Removing source computer account '$($staleAccount.DistinguishedName)' (left by CIFS delete) to release its SPNs" 'INFO'
+                    try {
+                        Remove-ShareMigAdComputerLdap -DomainController $srcDc_mg -DistinguishedName $staleAccount.DistinguishedName -Credential $srcCred_mg
+                        Write-ShareMigLog "Removed stale machine account '$staleName' from $srcDomain (DC: $srcDc_mg)" 'PASS'
+                    } catch {
+                        Write-ShareMigLog "FAILED to remove stale machine account '$staleName' from $srcDomain — $($_.Exception.Message)" 'ERROR'
+                        throw "Cannot proceed with migration: stale machine account '$staleName' exists in $srcDomain and could not be removed. Remove it manually and retry."
+                    }
+                } else {
+                    Write-ShareMigLog "No stale machine account '$staleName' in source domain $srcDomain — OK" 'INFO'
+                }
             }
 
-            if ($staleAccount) {
-                Write-ShareMigLog "Found stale machine account '$cifsName' in source domain $srcDomain — removing to prevent trust conflict" 'WARN'
-                try {
-                    Remove-ADComputer -Identity $cifsName -Server $srcDc_mg -Credential $srcCred_mg -Confirm:$false -ErrorAction Stop
-                    Write-ShareMigLog "Removed stale machine account '$cifsName' from $srcDomain (DC: $srcDc_mg)" 'PASS'
-                } catch {
-                    Write-ShareMigLog "FAILED to remove stale machine account '$cifsName' from $srcDomain — $($_.Exception.Message)" 'ERROR'
-                    throw "Cannot proceed with migration: stale machine account '$cifsName' exists in $srcDomain and could not be removed. Remove it manually and retry."
-                }
+            # --- Wait for the source-account deletion to reach the joining DC's Global Catalog ---
+            $srcNcDn = ConvertTo-ShareMigDomainDn -Domain $srcDomain
+            if ($WhatIfPreference) {
+                Write-ShareMigLog "WhatIf: would wait for GC $destSpnGc to release SPNs of '$cifsName'" 'INFO'
             } else {
-                Write-ShareMigLog "No stale machine account '$cifsName' in source domain $srcDomain — OK" 'INFO'
+                $pushArgs = if ([bool]$shareMigConfig.ShareMigration.ForceAdReplication) {
+                    $credMap = @{}
+                    $credMap[$destDomain] = $destAdCred
+                    $credMap[$srcDomain]  = $srcCred_mg
+                    @{ SourceDsa = $srcDcHost_mg; NamingContext = $srcNcDn; DomainCredentials = $credMap }
+                } else { $null }
+                try {
+                    Wait-ShareMigSpnRelease -DomainController $destSpnGc -CifsServerName $cifsName -Aliases $aliases -Domain $destDomain -Credential $destAdCred `
+                        -TimeoutMinutes $SpnReleaseTimeoutMinutes -ReplicationPush $pushArgs `
+                        -ReplicationHint "repadmin /syncall $srcDcHost_mg $srcNcDn /e /P /d   (pushes the deletion from the source DC to all GCs across sites)"
+                } catch {
+                    Write-ShareMigLog "CIFS is STOPPED on $vserver and was not joined to $destDomain. Run -Mode Rollback to return to $srcDomain, then force replication (repadmin hint above) and retry DomainMigration." 'ERROR'
+                    throw
+                }
             }
 
             $ou = if ($pair.DestinationOU) { $pair.DestinationOU } elseif ($shareMigConfig.ShareMigration.DestinationOrganizationalUnit) { $shareMigConfig.ShareMigration.DestinationOrganizationalUnit } else { $null }
             $destSiteForCifs = $shareMigConfig.ShareMigration.DestinationDefaultSiteName
-            # Aliases: prefer snapshot, fall back to config DestinationNetbiosAlias
-            $aliases = @($exportedPair.NetbiosAliases | Where-Object { $_ })
-            if ($aliases.Count -eq 0) {
-                $cfgAlias = $shareMigConfig.ShareMigration.DestinationNetbiosAlias
-                if ($cfgAlias) { $aliases = @($cfgAlias) }
-            }
             if ($PSCmdlet.ShouldProcess("$($destCluster.cluster)/$vserver", "Create CIFS server '$cifsName' in domain $destDomain")) {
                 $cifsParams = @{
                     ControllerName      = $destCluster.cluster
@@ -1628,7 +2088,7 @@ switch ($Mode) {
                 $vserver = $pair.DestinationVserver
                 if ($PSCmdlet.ShouldProcess("$($destCluster.cluster)/$vserver", "Set preferred DC '$destDc' for domain $destDomain")) {
                     try {
-                        Set-ShareMigPreferredDc -cluster $destCluster.cluster -Vserver $vserver -Domain $destDomain -DomainControllers @($destDc)
+                        Set-ShareMigPreferredDc -cluster $destCluster.cluster -Vserver $vserver -Domain $destDomain -DomainControllers @($destDc) | Out-Null
                     } catch {
                         Write-ShareMigLog "Preferred DC set FAILED on $vserver — $($_.Exception.Message)" 'ERROR'
                         throw
@@ -1640,15 +2100,19 @@ switch ($Mode) {
         }
 
         # --- Step 7/7: Import shares ---
+        # The CIFS server now lives in the destination domain: import to the destination side with
+        # destination AD context (DC with AD Web Services; falls back from the configured DC if 9389 is blocked).
         Write-ShareMigLog "--- Step 7/7: Importing shares ---" 'INFO'
         try {
-            Import-ShareMigration -SnapshotFile $SnapshotPath -Config $shareMigConfig -WorkspaceRoot $workspaceRoot -DomainControllerName $resolvedDc -DomainCredential $domainCredential | Out-Null
+            $destImportDc = Test-ShareMigAdConnection -Domain $destDomain -PreferredController (@($shareMigConfig.ShareMigration.DestinationDomainController)[0]) -Credential $destAdCred
+            Import-ShareMigration -SnapshotFile $SnapshotPath -Config $shareMigConfig -WorkspaceRoot $workspaceRoot -ImportTarget Destination -DomainControllerName $destImportDc -DomainCredential $destAdCred | Out-Null
         } catch {
             Write-ShareMigLog "Import FAILED — $($_.Exception.Message)" 'ERROR'
+            Write-ShareMigLog "CIFS is joined to $destDomain. Fix the cause, then re-run: -Mode Import -Target Destination -SnapshotPath '$SnapshotPath'" 'ERROR'
             throw
         }
         Write-ShareMigLog "=== DOMAIN MIGRATION COMPLETE ===" 'PASS'
-        $exported | ConvertTo-Json -Depth 12
+        Format-ShareMigImportSummary -Snapshot $exported -ImportTarget Destination
     }
     'TestCredentials' {
         # Pure AD authentication test — no CIFS server required
@@ -1857,7 +2321,7 @@ switch ($Mode) {
             if ($srcDnsServers.Count -gt 0 -and $srcDnsDomains.Count -gt 0) {
                 Write-ShareMigLog "--- Step 3/5: Restoring DNS on $vserver ---" 'INFO'
                 try {
-                    Set-ShareMigDns -cluster $cluster.cluster -Vserver $vserver -NameServers $srcDnsServers -Domains $srcDnsDomains
+                    Set-ShareMigDns -cluster $cluster.cluster -Vserver $vserver -NameServers $srcDnsServers -Domains $srcDnsDomains | Out-Null
                 } catch {
                     Write-ShareMigLog "DNS restore FAILED on $vserver — $($_.Exception.Message)" 'ERROR'
                     throw
@@ -1873,8 +2337,8 @@ switch ($Mode) {
             $cifsName = if ($snapPair -and $snapPair.CifsServerName) { $snapPair.CifsServerName } else { $vserver }
 
             # --- Pre-check: Remove stale machine account from destination domain ---
-            # If a trust exists between domains, a leftover computer object in the destination
-            # domain can cause "constraint violation" when recreating it in the source (sub)domain.
+            # A leftover destination-domain account keeps HOST/<name> SPNs, and SPN uniqueness is
+            # forest-wide ("constraint violation" on join). LDAP is used so ADWS (9389) is not needed.
             $destDomain  = $shareMigConfig.ShareMigration.DestinationDomain
             $destDc_rb   = @($shareMigConfig.ShareMigration.DestinationDomainController)[0]
             $destCredName_rb = $shareMigConfig.ShareMigration.DestinationDomainCredentialName
@@ -1884,9 +2348,7 @@ switch ($Mode) {
             $destCred_rb = [pscredential]::new($destCredUser_rb, $destSec_rb)
 
             try {
-                $staleAccount = Get-ADComputer -Identity $cifsName -Server $destDc_rb -Credential $destCred_rb -ErrorAction Stop
-            } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
-                $staleAccount = $null
+                $staleAccount = Get-ShareMigAdComputerLdap -DomainController $destDc_rb -Domain $destDomain -Name $cifsName -Credential $destCred_rb
             } catch {
                 # If we can't even query — log warning but don't block (DC may be unreachable post-DNS change)
                 Write-ShareMigLog "Could not query destination domain for stale machine account '$cifsName': $($_.Exception.Message)" 'WARN'
@@ -1894,9 +2356,9 @@ switch ($Mode) {
             }
 
             if ($staleAccount) {
-                Write-ShareMigLog "Found stale machine account '$cifsName' in destination domain $destDomain — removing to prevent trust conflict" 'WARN'
+                Write-ShareMigLog "Removing destination computer account '$($staleAccount.DistinguishedName)' (left by CIFS delete) to release its SPNs" 'INFO'
                 try {
-                    Remove-ADComputer -Identity $cifsName -Server $destDc_rb -Credential $destCred_rb -Confirm:$false -ErrorAction Stop
+                    Remove-ShareMigAdComputerLdap -DomainController $destDc_rb -DistinguishedName $staleAccount.DistinguishedName -Credential $destCred_rb
                     Write-ShareMigLog "Removed stale machine account '$cifsName' from $destDomain (DC: $destDc_rb)" 'PASS'
                 } catch {
                     Write-ShareMigLog "FAILED to remove stale machine account '$cifsName' from $destDomain — $($_.Exception.Message)" 'ERROR'
@@ -1911,6 +2373,26 @@ switch ($Mode) {
             if ($aliases.Count -eq 0) {
                 $cfgAlias = $shareMigConfig.ShareMigration.SourceNetbiosAlias
                 if ($cfgAlias) { $aliases = @($cfgAlias) }
+            }
+
+            # --- Wait for the destination-account deletion to reach the joining (source) DC's Global Catalog ---
+            $srcSpnGc  = if (@($shareMigConfig.ShareMigration.SourceDomainController)[0]) { @($shareMigConfig.ShareMigration.SourceDomainController)[0] } else { $srcDomain }
+            $srcAdCred = [pscredential]::new($srcCredUser, (ConvertTo-SecureString $srcDomainPass -AsPlainText -Force))
+            $destDcHost_rb = if ($destDc_rb) { Get-ShareMigDcHostName -DomainController $destDc_rb -Credential $destCred_rb } else { '<destination DC>' }
+            $destNcDn_rb = ConvertTo-ShareMigDomainDn -Domain $destDomain
+            $pushArgs_rb = if ([bool]$shareMigConfig.ShareMigration.ForceAdReplication -and $destDc_rb) {
+                $credMap_rb = @{}
+                $credMap_rb[$srcDomain]  = $srcAdCred
+                $credMap_rb[$destDomain] = $destCred_rb
+                @{ SourceDsa = $destDcHost_rb; NamingContext = $destNcDn_rb; DomainCredentials = $credMap_rb }
+            } else { $null }
+            try {
+                Wait-ShareMigSpnRelease -DomainController $srcSpnGc -CifsServerName $cifsName -Aliases $aliases -Domain $srcDomain -Credential $srcAdCred `
+                    -TimeoutMinutes $SpnReleaseTimeoutMinutes -ReplicationPush $pushArgs_rb `
+                    -ReplicationHint "repadmin /syncall $destDcHost_rb $destNcDn_rb /e /P /d   (pushes the deletion from the destination DC to all GCs across sites)"
+            } catch {
+                Write-ShareMigLog "CIFS create skipped on $vserver — $($_.Exception.Message)" 'ERROR'
+                return
             }
             $srcOu = $shareMigConfig.ShareMigration.SourceOrganizationalUnit
             $cifsParams = @{
@@ -1956,7 +2438,7 @@ switch ($Mode) {
         Write-ShareMigLog '--- Step 5/5: Importing shares from snapshot ---' 'INFO'
         $rollbackDc = @($shareMigConfig.ShareMigration.SourceDomainController)[0]
         $rollbackCred = New-Object pscredential($srcCredUser, (ConvertTo-SecureString $srcDomainPass -AsPlainText -Force))
-        Import-ShareMigration -SnapshotFile $SnapshotPath -Config $shareMigConfig -WorkspaceRoot $workspaceRoot -DomainControllerName $rollbackDc -DomainCredential $rollbackCred | Out-Null
+        Import-ShareMigration -SnapshotFile $SnapshotPath -Config $shareMigConfig -WorkspaceRoot $workspaceRoot -ImportTarget Source -DomainControllerName $rollbackDc -DomainCredential $rollbackCred | Out-Null
         Write-ShareMigLog '=== ROLLBACK COMPLETE ===' 'PASS'
     }
     'ResetCifsPassword' {

@@ -86,6 +86,7 @@ sm -Filter "share"               # Pre-filter
 | `-DomainController` | Override DC hostname |
 | `-ApprovePreflight` | Required flag to acknowledge preflight creates test objects |
 | `-Force` | Skip confirmations |
+| `-SpnReleaseTimeoutMinutes` | Max wait (default 60) for the joining DC's Global Catalog to stop showing the CIFS/alias SPNs on the deleted old-domain account before ONTAP joins |
 | `-WhatIf` | Dry-run (SupportsShouldProcess) |
 
 ## Workflow Details
@@ -122,6 +123,19 @@ registration failure stops the migration or rollback before share import.
 
 With `AutoRegisterSPN: false`, the workflow logs duplicate-safe `SETSPN -S`
 commands for manual execution instead.
+
+### Forest-wide SPN Uniqueness (Join "Constraint violation")
+Same-forest migrations (child → parent domain) share the short SPN `HOST/<CIFS>`.
+ONTAP's join fails at `[108] Could not modify account ... Constraint violation`
+while the joining DC's Global Catalog still shows the deleted old-domain account.
+DomainMigration therefore runs an SPN pre-check before stopping CIFS, removes the
+stale old-domain account via LDAP, and waits for GC replication before joining
+(Rollback does the same in reverse). All AD reads/writes here use LDAP 389 / GC
+3268, not ADWS 9389. With `ForceAdReplication: true` the first conflict triggers a
+forest-wide push of the old domain's partition (`repadmin /syncall <DC> <NC> /e /P`
+equivalent) via WinRM on an auto-discovered DC — parent PDC emulator, then parent
+DCs, then subdomain PDC/DCs; never hard-code a run host. Offline test:
+`scripts/testing/Test-ShareMigSpnRegistration.ps1`.
 
 ## Dependencies
 - `NetApp.ONTAP` PowerShell module
