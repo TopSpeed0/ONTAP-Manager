@@ -1,6 +1,6 @@
 ---
 name: ndmp-copy
-description: 'Storage-to-storage file copy between NetApp clusters using NDMP. Use when: ndmpcopy, NDMP-Copy, backupuser with role backup, Ndmp_Copy.ps1, ndmp-copy.bat, cross-cluster file copy, same-cluster file copy, <cluster> to <cluster> copy, NDMP prerequisites, NDMP enable, ndmp generate-password, node-scope-mode.'
+description: 'Storage-to-storage file copy between NetApp clusters using NDMP, plus NDMP scope/LIF/CAB troubleshooting for backup applications. Use when: ndmpcopy, NDMP-Copy, backupuser with role backup, Ndmp_Copy.ps1, ndmp-copy.bat, cross-cluster file copy, same-cluster file copy, <cluster> to <cluster> copy, NDMP prerequisites, NDMP enable, ndmp generate-password, node-scope-mode, CAB / extension 0x2050, preferred-interface-role, vserver services ndmp status, NDMP sessions, NDMP backup throughput, which LIF NDMP uses, ndmp.ctrl.on.e0m, vsadmin-backup user, MD5 password hash on a backup user.'
 argument-hint: 'Specify source cluster/path and destination cluster/path'
 ---
 
@@ -20,6 +20,7 @@ argument-hint: 'Specify source cluster/path and destination cluster/path'
 - Both clusters must have NDMP enabled cluster-wide and `node-scope-mode` OFF
 - The script resolves node-mgmt LIFs for **both** source and destination volumes — each LIF must be on the same node that owns the respective volume's aggregate
 - The `ndmpcopy` command always executes on the **source** node
+- **Backup applications use the same NDMP service.** For scope, LIF type, CAB, backup-user roles and how to read `vserver services ndmp status`, see [references/ndmp-scope-lif-cab.md](references/ndmp-scope-lif-cab.md). It is based on the NetApp KB *How to identify which resources are available through NDMP based on LIF type* and checked live.
 
 ## Prerequisites
 
@@ -192,6 +193,16 @@ Runs `pwsh -NoProfile -ExecutionPolicy Bypass` — does not load the workspace p
   ]
 }
 ```
+
+## Pitfalls (verified on 9.16.1P15)
+
+- **`statistics lif show` does not count NDMP data.** Intercluster LIFs showed under 1 MB/s while NDMP moved about 0.5 GB/s through their port. To measure, use `data-bytes-processed` deltas and `node run -node <n> -command "ifstat <port>"` deltas over at least 2 minutes. See [gotcha 20](../ontap-cluster-info/references/ontap-observability-gotchas.md#20-statistics-lif-show-does-not-count-ndmp-data--use-ifstat-port-deltas).
+- **`ndmp status` `Node` is the control node.** With CAB, the data leaves from the **volume's** node, through the first `preferred-interface-role` LIF type present there, usually the intercluster VLAN port. That port is shared with SnapMirror.
+- **The `Vserver` column tells you the login scope.** The admin SVM means a cluster-wide `admin`/`backup` user. A data SVM means an SVM-scoped `vsadmin-backup` user. This is how to tell whether a per-SVM backup user is still in use.
+- **The NDMP password is derived from the user password.** Resetting the user (for example to clear an MD5 hash) changes the NDMP password, so update `config.json` `NdmpPassword` and every backup application at the same time. AD users cannot authenticate NDMP.
+- **`security login show -fields hash-function`** needs `set -privilege advanced`. At admin it is "invalid argument".
+- **`Get-<Alias>Csv` fails on `security login show`** with "The member "User Name or Group Name" is already present", because two fields share one display header. Use `<alias>-ssh` with `set -showseparator "|"` and parse it yourself.
+- **`vserver services ndmp status -fields user`** is invalid, because the session does not expose the user. Infer it from the `Vserver` column.
 
 ## Known Use Cases
 | Source | Destination | Path |

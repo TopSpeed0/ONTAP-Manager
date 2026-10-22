@@ -277,6 +277,11 @@ A rejection in **under 1 ms** (`put_object_process_time_histogram` all in `<600u
 | `bucket show -fields incomplete-multipart-upload-count` / `role` | invalid argument | `bucket show -instance` (advanced) |
 | `security certificate show -fields subject-alternative-name` | invalid argument | Pull the cert over TLS and read the SAN extension client-side |
 | `network interface show -service-policy default-intercluster` on a cluster with custom policies | no entries | List all admin-SVM LIFs; intercluster LIFs may use `custom-system-*` policies |
+| `security login show -fields hash-function` (admin privilege) | invalid argument | `set -privilege advanced` first (9.16.1P15) |
+| `vserver services ndmp status -fields user` | invalid argument | Not exposed. The `Vserver` column shows the login scope (admin SVM = cluster-wide user) |
+| `event log show ... -rows 40` | invalid argument | No `-rows`. Filter by `-message-name`/`-time` and trim client-side |
+| `event log show -time >10/15/2026` | invalid value | The time part is mandatory: `-time >"10/15/2026 00:00:00"` |
+| `vserver show -fields state` | invalid argument | `operational-state` (and `subtype` for `dp-destination`) |
 
 When a script flags failures by matching `Error:` in output, note that `snapmirror show -instance` contains the field labels `Transfer Error:` and `Last Transfer Error:`. Match `^Error:` or `is not a recognized`/`invalid argument` instead.
 
@@ -302,3 +307,22 @@ $idx = (Invoke-WebRequest "https://<cluster_mgmt>/spi/<node>/etc/log/mlog/" -Cre
 SnapMirror S3 / FabricLink problems show up in `/etc/log/mlog/mgwd.log` as `ERR: fabriclink: ...` lines. In EMS they appear at most as `fabriclink.retry.delay` (NOTICE, hidden by default). On ~25 MB/node `mgwd.log` covers about a day. Grep for `fabriclink` **and** `ERR:|fail|create_link`; the rest is DEBUG noise.
 
 Example of a failure line worth reporting: `ERR: fabriclink: get_endpoint_types ... Fabriclink ep-type check failed with error: Failed to get information for object store "00000000-0000-0000-0000-000000000000"`. A null object-store UUID points at a FabricLink row with no valid object-store config. Compare `snapmirror object-store config show` with `snapmirror show` (see [KnownIssues/s3-put-503-css-error-12-stale-fabriclink.md](../../../../KnownIssues/s3-put-503-css-error-12-stale-fabriclink.md)).
+
+## 20. `statistics lif show` does not count NDMP data — use `ifstat` port deltas
+
+Measured on 9.16.1P15, during four active NDMP dumps (Vserver-scope, CAB) with no SnapMirror transfer running. The sessions' `data-bytes-processed` moved **about 537 MB/s** in total, but `statistics lif show -lif *_ic*` showed the intercluster LIFs at **under 1 MB/s**. Over the same window, the intercluster VLAN **port** under those LIFs transmitted **about 405 MB/s** on the node hosting three of the volumes, which matched their 408 MB/s. NDMP data does leave on the intercluster port, but LIF statistics do not count it.
+
+```
+# NDMP throughput: two readings, timed by the cluster clock (not the ssh "Last login" line)
+cluster date show -node <node>
+vserver services ndmp status -fields session-id,data-path,data-bytes-processed
+# ... wait >= 120 s, repeat both, divide the deltas by the interval
+
+# Wire throughput per port: two ifstat snapshots, same interval
+system node run -node <node> -command "ifstat <ifgrp>-<vlan>"
+```
+
+- `ifstat` totals are **rounded** (`12779m` frames, `190t` bytes), so take deltas over **at least 2 minutes**. On a port with a large lifetime total, use **frames** rather than bytes.
+- `ifstat` **Bytes/second** and **Frames/second** are **lifetime averages** since the counters were last reset, not current rates.
+- A nodeshell `"ifstat a; ifstat b; ifstat c"` chain can silently drop one of the ports. Check that every port you asked for appears in the output.
+- Before attributing port traffic to NDMP, rule out SnapMirror on the same intercluster port: `snapmirror list-destinations -fields status,transfer-progress` on the source, and `snapmirror show -fields status` on the destination.
