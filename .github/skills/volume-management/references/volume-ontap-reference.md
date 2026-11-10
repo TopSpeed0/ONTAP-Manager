@@ -126,4 +126,11 @@ snapshot policy show -fields policy,enabled,schedule,count
 
 # Modify volume snapshot policy
 volume modify -vserver <svm> -volume <name> -snapshot-policy <policy>
+
+# Change a schedule's copy count inside a policy (-newcount, NOT -count)
+snapshot policy modify-schedule -vserver <policy-owner> -policy <policy> -schedule <schedule> -newcount <n>
+
+# Add / remove a schedule (-count is correct on add-schedule)
+snapshot policy add-schedule -vserver <policy-owner> -policy <policy> -schedule <schedule> -count <n>
+snapshot policy remove-schedule -vserver <policy-owner> -policy <policy> -schedule <schedule>
 ```

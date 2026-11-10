@@ -104,6 +104,27 @@ Get-<Prefix>Csv -Command "vol move show -fields volume,vserver,state,phase,perce
 <cluster-ssh> -Command "vol autosize -vserver <svm> -volume <vol_name> -mode grow_shrink -maximum-size <max> -grow-threshold-percent 85 -shrink-threshold-percent 50"
 ```
 
+### Change a Snapshot Policy's Retention
+Editing a policy affects every volume that uses it, including Trident PVCs on `default`.
+```powershell
+# Check current schedules/counts first
+<cluster-ssh> -Command "snapshot policy show -vserver <policy-owner> -policy <policy> -fields schedules,counts,prefixes,snapmirror-labels"
+
+# Change how many copies a schedule keeps
+<cluster-ssh> -Command "snapshot policy modify-schedule -vserver <policy-owner> -policy <policy> -schedule daily -newcount 4"
+
+# Drop a schedule from the policy
+<cluster-ssh> -Command "snapshot policy remove-schedule -vserver <policy-owner> -policy <policy> -schedule weekly"
+```
+
+Pitfalls (seen on ONTAP 9.16.1):
+- `modify-schedule` takes **`-newcount`**, not `-count` (also `-newsnapmirror-label`, `-newretention-period`). `-count` fails with `invalid argument "-count"`. `-count` is only valid on `add-schedule` and `snapshot policy create`.
+- `-vserver` is the policy **owner**: the admin SVM (cluster name) for cluster-scoped policies such as `default`, not the data SVM.
+- `remove-schedule` returning `Schedule does not exist in snapshot policy` means it is already gone. Confirm with `snapshot policy show` instead of retrying.
+- Removing a schedule does **not** delete the snapshots it already made. They no longer rotate, so delete them by hand (`volume snapshot delete -vserver * -volume * -snapshot weekly.<date>`).
+- A lower count is enforced on the next run of that schedule, not immediately.
+- Don't size snapshot deletes from `volume snapshot compute-reclaimable` alone. On an AFF it reported ~1 GB for snapshots whose deletion freed ~2.2 TB; the `size` column of `volume snapshot show` was the better guide.
+
 ### Volume Clone
 ```powershell
 <cluster-ssh> -Command "vol clone create -vserver <svm> -flexclone <clone_name> -parent-volume <parent_vol>"
