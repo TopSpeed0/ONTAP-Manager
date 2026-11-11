@@ -20,6 +20,8 @@ argument-hint: 'Specify mode (Export, Import, Preflight, Sync) and cluster/SVM p
 - **Domain prefix stripping**: `DOMAIN\username` → `username` for AD queries
 - **DFS** is off by default (`SkipDFS: true`). Optional destination DFS link creation uses `New-NcSymlink` + `Add-NcCifsSymlink` (widelink pattern)
 
+- Bulk ACL changes on the target share (icacls vs NTFSSecurity, elevation, double hop, progress): [smb-acl-bulk-changes.md](./references/smb-acl-bulk-changes.md)
+
 ## Configuration
 
 Two config files work together:

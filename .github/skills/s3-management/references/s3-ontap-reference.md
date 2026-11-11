@@ -240,7 +240,10 @@ snapmirror policy create -vserver <svm> -policy <name> -type continuous -rpo 360
 # 5. Install CA certificates cross-cluster
 security certificate install -type server-ca -vserver <admin_svm> -cert-name <cert>
 
-# 6. Create relationship
+# 6. Create relationship - run on the SOURCE cluster (it owns the relationship and the policy).
+#    On the destination it fails: 'Failed to create link since source vserver is not present in the local cluster'.
+#    It initializes on create (state Snapmirrored); step 7 is only needed if it shows Uninitialized.
+#    List with 'snapmirror show -policy-type continuous' (a '-source-path <svm>:*' wildcard returns nothing).
 snapmirror create -source-path <src_svm>:/bucket/<src_bucket> -destination-path <dst_svm>:/bucket/<dst_bucket> -policy <policy>
 
 # 7. Initialize

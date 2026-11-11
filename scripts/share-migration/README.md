@@ -246,6 +246,12 @@ When DCs enforce LDAP signing and ONTAP `session-security-for-ad-ldap` is `none`
 3. **Seal** (encrypts + signs): `cifs security modify -vserver <vserver> -session-security-for-ad-ldap seal`
 4. **Disable DC requirement** (not recommended): Disable LDAP signing requirement in Domain GPO or DC registry
 
+> **Since the Microsoft October 2026 DC updates (NetApp SU628 / CONTAP-821088), `sign` or `seal` is mandatory.**
+> With `none`, ONTAP binds with a `cifs/<dc>` ticket and patched DCs reject it (`LDAP Error (49) Invalid credentials`,
+> `The GSSAPI target name does not match any LDAP SPN's registered for this server`). Options 1, 2 and 4 above do not
+> fix that on their own: keep `sign`/`seal` even with LDAPS/StartTLS, and relaxing the GPO has no effect. See
+> [KnownIssues/ldap-invalid-credentials-oct-2026-dc-update-session-security-none.md](../../KnownIssues/ldap-invalid-credentials-oct-2026-dc-update-session-security-none.md).
+
 ## Discovery Mode Logic
 
 The script determines discovery-mode using this priority:

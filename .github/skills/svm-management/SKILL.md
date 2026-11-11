@@ -22,6 +22,9 @@ argument-hint: 'Specify operation (create, modify, configure protocols) and SVM 
 - ONTAP 9.13.1+: can set **max capacity** and threshold alerts on SVMs
 - SVM admin role: `vsadmin` (can create custom RBAC roles)
 - For detailed reference, see [ONTAP 9 SVM Reference](./references/svm-ontap-reference.md)
+- System Manager login limited to specific SVMs (custom cluster role, 9.5 pitfalls): [rbac-svm-scoped-sysmgr-9.5.md](./references/rbac-svm-scoped-sysmgr-9.5.md)
+- Linux NFSv3 client checklist (mount point, fstab, EOL Debian over 443): [nfs-linux-client-checklist.md](./references/nfs-linux-client-checklist.md)
+- NFS `Permission denied` on an NTFS volume: [KnownIssues/nfsv3-permission-denied-ntfs-volume-unmapped-uid-dead-sids.md](../../../KnownIssues/nfsv3-permission-denied-ntfs-volume-unmapped-uid-dead-sids.md)
 
 ## Procedure
 
@@ -171,6 +174,18 @@ deterministically.
 **6. Workgroup mode needs no DC at all.** If the SVM only has to serve SMB shares in a lab
 and does not need AD identity, a non-domain CIFS server sidesteps the whole LSA path and
 works with zero firewall change.
+
+**7. `Invalid Credentials` (LDAP 49) after the DCs got the October 2026 update = session
+security `none` (SU628 / CONTAP-821088).** With `session-security-for-ad-ldap none` (the
+ONTAP default) ONTAP binds with a ticket for `cifs/<dc>`; patched DCs accept only
+`ldap/<dc>`. secd shows `The GSSAPI target name does not match any LDAP SPN's registered
+for this server`. Open binds survive, so it hits at the next rebind (failover, reboot,
+giveback) and breaks CIFS create/modify, name mapping and user/group lookups. Set `sign`
+(or `seal`) on every SVM, and on any LDAP client config that binds to AD, then
+`vserver cifs domain discovered-servers reset-servers`. Relaxing the DC signing GPO does
+**not** help. Sign/seal needs correct DC PTR records. Full article, audit commands and
+fixed-release table: [KnownIssues/ldap-invalid-credentials-oct-2026-dc-update-session-security-none.md](../../../KnownIssues/ldap-invalid-credentials-oct-2026-dc-update-session-security-none.md).
+When creating a new SVM, set `sign` before the CIFS join.
 
 ### Configure iSCSI
 ```powershell

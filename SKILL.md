@@ -103,6 +103,7 @@ Schema: see `config.template.json` (tracked). First run auto-copies template to 
 ## Knowledge base
 
 - `KnownIssues/` (tracked) — sanitized, generic case articles. **Search first.**
+  - **Active critical bulletin — SU628 (Nov 2026):** after the Microsoft October 2026 DC updates, every SVM with `session-security-for-ad-ldap none` (the default) fails new AD LDAP binds with `Invalid Credentials`. Fix = `sign`/`seal` now, ONTAP P-release with CONTAP-821088 later. See `KnownIssues/ldap-invalid-credentials-oct-2026-dc-update-session-security-none.md` for any AD/LDAP/CIFS-join/name-mapping failure.
 - `.github/Netapp Cases/` (gitignored) — raw personal case summaries with real hostnames/IPs. Search when KnownIssues has no match.
 - `.github/skills/ontap-cluster-info/references/ontap-observability-gotchas.md` — **read before promising historical evidence.** Measured REST metric retention windows, EMS retention (API ~12 h vs SPI log files ~weeks), and the traps that waste the most time (deprecated `v3-tcp-max-*` values, FlexClone move splits, QoS `Is Shared`, latency-component breakdown).
 - `PDF/` — official ONTAP 9 documentation
