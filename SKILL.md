@@ -1,6 +1,6 @@
 ---
 name: workspace-netapp-code
-description: Primary NetApp ONTAP automation workspace. TRIGGER when user mentions "Netapp-Code-WorkSpace" / "Netapp-Code" / "the NetApp workspace" / ONTAP cluster / Invoke-OntapCsv / Get-OntapTargetClusters / Load-Config / NetApp Cases knowledge base / `.github/skills/` directory / test connection ONTAP / check ONTAP / cluster health / health check / test all clusters / cluster status / netapp health / all clusters / netapp cluster / sas-diag / snapmirror monitor / quota / NDMP copy / DFS cleanup / delete DFS share / decommission share / File System Analytics / FSA / volumes or qtree to delete / Invoke-DFSDecommission / ForceDeletePath / OverrideManifest / VerdictFile / Script-4-Human / CAB1 sheet / DFS tracker workbook / mark for deletion / approve deletion.
+description: Primary NetApp ONTAP automation workspace. TRIGGER when user mentions "Netapp-Code-WorkSpace" / "Netapp-Code" / "the NetApp workspace" / ONTAP cluster / Invoke-OntapCsv / Get-OntapTargetClusters / Load-Config / NetApp Cases knowledge base / `.github/skills/` directory / test connection ONTAP / check ONTAP / cluster health / health check / test all clusters / cluster status / netapp health / all clusters / netapp cluster / sas-diag / snapmirror monitor / quota / NDMP copy / DFS cleanup / delete DFS share / decommission share / File System Analytics / FSA / volumes or qtree to delete / Invoke-DFSDecommission / ForceDeletePath / OverrideManifest / VerdictFile / Script-4-Human / CAB1 sheet / DFS tracker workbook / mark for deletion / approve deletion / -StartWatcher / watch the upgrade / upgrade dashboard / NDU progress / cluster image update watch.
 ---
 
 # Netapp-Code-WorkSpace
@@ -63,7 +63,14 @@ Read the matching project-local domain skill before acting on a capability:
 - [Snapshot Preservation](.github/skills/snapshot-preservation/SKILL.md)
 - [SVM-DR](.github/skills/svm-dr/SKILL.md)
 - [SVM Management](.github/skills/svm-management/SKILL.md)
+- [Upgrade Watcher](.github/skills/upgrade-watcher/SKILL.md) — `-StartWatcher <cluster1>,<cluster2>,...`: read-only NDU dashboard (gauges, Health tab, timeline) + one watcher agent per cluster
 - [Volume Management](.github/skills/volume-management/SKILL.md)
+
+### Options
+
+| Option | Does |
+|---|---|
+| `-StartWatcher <cluster1>,<cluster2>,... [-Target <version>\|<cluster>=<version>,...]` | Follow [upgrade-watcher](.github/skills/upgrade-watcher/SKILL.md): start the read-only upgrade dashboard and one watcher agent per cluster. Never runs upgrade, takeover or giveback commands. |
 
 ## Config-driven ONTAP automation workspace
 

@@ -96,3 +96,6 @@ scripts/dfs-cleanup/override-20260804.json
 # scripts/dfs-cleanup/Script-4-Human.ps1). Carry real domain, OU, account and cluster
 # names so the blocks are copy-paste ready - which is exactly why they stay local.
 .github/skills/**/NOTES-local.md
+
+# Upgrade watcher run data: real cluster/node names, events, timelines
+scripts/upgrade-watcher/runs/
