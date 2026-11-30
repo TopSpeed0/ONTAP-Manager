@@ -51,7 +51,7 @@ credentials/vault_credentials*.yml
 ansible/s3-bucket-provision/provision_s3_bucket.yml
 ansible/s3-bucket-provision/provision_s3_bucket_admin.yml
 ansible/s3-bucket-provision/provision_s3_bucket_dev.yml
-ansible/s3-bucket-provision/README_nexyte.md
+ansible/s3-bucket-provision/README_*.md
 ansible/s3-bucket-provision/_provision_vars.json
 ansible/s3-bucket-provision/_vault_pass.tmp
 
@@ -70,7 +70,7 @@ credentials/credentials.json
 debug/
 
 # Site-specific DR reports (too coupled to local cluster topology)
-scripts/reports/Get-NI-DR-Report*.ps1
+Get-*-DR-Report*.ps1
 
 # Personal NetApp support cases (raw, contain customer name + internal links)
 .github/Netapp Cases/
@@ -89,13 +89,49 @@ scripts/snapshots/reports/
 
 # Old quota report (superseded by Clusters Quota Policy Manger.ps1)
 scripts/quota/Clusters Quota Reports (old).ps1
-Get-NI-DR-Report*.ps1
-scripts/dfs-cleanup/override-20260804.json
+scripts/dfs-cleanup/override-*.json
 
 # Real-value companions to the tracked, placeholder skill files (same convention as
 # scripts/dfs-cleanup/Script-4-Human.ps1). Carry real domain, OU, account and cluster
 # names so the blocks are copy-paste ready - which is exactly why they stay local.
-.github/skills/**/NOTES-local.md
+NOTES-local.md
+*-local.*
+*.local.md
 
 # Upgrade watcher run data: real cluster/node names, events, timelines
 scripts/upgrade-watcher/runs/
+
+# Safety net: secrets, exports and personal files anywhere in the tree
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.ppk
+*.kdbx
+*.cred
+*.clixml
+*cred*.xml
+*.token
+kubeconfig
+.kube/
+*.log
+logs/
+exports/
+*.xlsx
+*.xlsm
+*.xls
+~$*
+*.msg
+*.eml
+*.pst
+*.har
+*.pcap
+*.pcapng
+*.pdf
+*.zip
+*.7z
+*.bak
+*.tmp
