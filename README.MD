@@ -410,7 +410,7 @@ Encrypts a password using AES-256 and saves it as a `.cred` file. Auto-generates
 
 ```powershell
 # One-time: store a password with username (prompts interactively)
-.\scripts\credentials\New-Credential.ps1 -Name "ontap_s3" -UserName "sm_s3_dev"
+.\scripts\credentials\New-Credential.ps1 -Name "ontap_s3" -UserName "<s3-user>"
 
 # Overwrite an existing credential
 .\scripts\credentials\New-Credential.ps1 -Name "ontap_s3" -Force

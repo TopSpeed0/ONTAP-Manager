@@ -580,7 +580,7 @@ These are completely independent — different names, different auth, different 
 
 | | ONTAP Management User | S3 Object Store User |
 |---|---|---|
-| **Examples** | `admin`, `svm_s3_dev`, `s3_devops_api` | `sm_s3_dev`, `root`, `my-service-user` |
+| **Examples** | `admin`, `svm_s3_dev`, `s3_devops_api` | `s3_user`, `root`, `my-service-user` |
 | **Auth** | username + password | access_key + secret_key |
 | **Plane** | Management (REST API, SSH, System Manager) | Data (S3 protocol — aws-cli, rclone, SDKs) |
 | **Created via** | `security login create` | `vserver object-store-server user create` |
