@@ -187,7 +187,6 @@ $scriptsToValidate = @(
     @{ Name = 'Load-Config.ps1';                       Path = "$rootDir\Load-Config.ps1" }
     @{ Name = 'profile1.ps1';                          Path = "$rootDir\profile1.ps1" }
     @{ Name = 'Start-Docs.ps1';                        Path = "$rootDir\Start-Docs.ps1" }
-    @{ Name = 'Push-Both.ps1';                         Path = "$rootDir\Push-Both.ps1" }
     @{ Name = 'scripts\credentials\Get-Credential.ps1'; Path = "$rootDir\scripts\credentials\Get-Credential.ps1" }
     @{ Name = 'scripts\credentials\New-Credential.ps1'; Path = "$rootDir\scripts\credentials\New-Credential.ps1" }
     @{ Name = 'scripts\disk\sas-diag.ps1';             Path = "$rootDir\scripts\disk\sas-diag.ps1" }
@@ -1051,7 +1050,7 @@ if (Test-Path $gitDir) {
     }
 
     # Check expected branches
-    foreach ($expectedBranch in @('master', 'public-clean')) {
+    foreach ($expectedBranch in @('main')) {
         $refCheck = git -C $rootDir show-ref --verify "refs/heads/$expectedBranch" 2>$null
         if ($LASTEXITCODE -eq 0) {
             Add-TestResult -Category 'Git' -TestName "Branch: $expectedBranch" -Status 'Pass' -Message 'Exists'

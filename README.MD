@@ -108,7 +108,6 @@ SKILL.md                   # Project-owned workspace skill index (Claude/Hermes 
 CLAUDE.md                  # Shared always-on instructions for Copilot and Claude
 Load-Config.ps1              # Central config loader — auto-generates functions
 Start-Docs.ps1               # One-liner: Python check + docs server + config load
-Push-Both.ps1                # Push public-clean to GitHub main + Bitbucket snapshot-sanitized in one step
 profile1.ps1                 # Workspace profile — modules + dot-sources Load-Config
 .github/
   agents/                    # Custom Copilot agents (@sanitizer, etc.)
