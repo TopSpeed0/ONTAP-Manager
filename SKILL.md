@@ -128,7 +128,3 @@ Schema: see `config.template.json` (tracked). First run auto-copies template to 
 - `credentials/` — AES-256 encrypted password store (for Ansible/API use, not for SSH/module auth)
 - `Start-Docs.ps1` — launches HTTP docs server + opens `docs/index.html` hub
 - `docs/index.html` — static SPA that renders README.MD + cluster widget from config.json
-
-## Safety
-
-Follow the shared safety rules in `CLAUDE.md` and the matching domain skill before any state-changing operation. Never bypass the DFS Cleanup verdict/approval gates, and always obtain explicit confirmation before destructive ONTAP operations.

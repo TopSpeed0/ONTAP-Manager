@@ -261,7 +261,9 @@ ONTAP S3 uses self-signed certificates by default. All clients must disable cert
 - Suppress Python warnings: `$env:PYTHONWARNINGS = "ignore"`
 
 ### put-object Checksum Errors
-If `aws s3api put-object` fails on ONTAP, use `aws s3 cp` instead, or set:
+New AWS CLI/SDK versions add checksums that ONTAP rejects on upload (`x-amz-content-sha256 must be UNSIGNED-PAYLOAD...`).
+Confirmed on ONTAP 9.13.1P9 and 9.16.1P15 (aws-cli 2.31.27): both `aws s3api put-object` and `aws s3 cp` fail, so `s3 cp` is not a workaround.
+List, download and delete work; rclone is not affected. For SDK apps use `request_checksum_calculation = when_required`. Set before uploading:
 ```powershell
 $env:AWS_REQUEST_CHECKSUM_CALCULATION = "WHEN_REQUIRED"
 $env:AWS_RESPONSE_CHECKSUM_VALIDATION = "WHEN_REQUIRED"
