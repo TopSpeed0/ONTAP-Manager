@@ -64,6 +64,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# Load-Config.ps1 (dot-sourced below) and the per-cluster loops assign $cluster, which is the
+# same variable as -Cluster in PowerShell. Keep the caller's value before it gets overwritten.
+$clusterFilter = $Cluster
 $rootDir = (Resolve-Path "$PSScriptRoot\..\..").Path
 $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 
@@ -141,7 +144,7 @@ function Invoke-ClusterSsh {
             -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
         $exited = $proc.WaitForExit($TimeoutSec * 1000)
         if ($exited) {
-            $output = @(Get-Content $outFile -ErrorAction SilentlyContinue)
+            $output = @(Get-Content $outFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^Last login time:' })
             return $output, $proc.ExitCode
         } else {
             try { $proc.Kill() } catch {}
@@ -681,12 +684,12 @@ if ($SkipConnectivity) {
             $sshOut, $ec = Invoke-ClusterSsh -Host_ $host_ -Cmd 'version' -TimeoutSec 15
             $sw.Stop()
             if ($ec -eq 0) {
-                $ver = [string]($sshOut | Select-Object -First 1)
+                $ver = [string]($sshOut | Where-Object { $_ -match '\S' } | Select-Object -First 1)
                 Add-TestResult -Category 'SSH' -TestName $cl.cluster -Status 'Pass' -Message $ver.Trim() -DurationMs $sw.ElapsedMilliseconds
             } elseif ($ec -eq 124) {
                 Add-TestResult -Category 'SSH' -TestName $cl.cluster -Status 'Fail' -Message "SSH timed out after 15s" -DurationMs $sw.ElapsedMilliseconds
             } else {
-                $errLine = [string]($sshOut | Select-Object -First 1) -replace "`r|`n", ''
+                $errLine = [string]($sshOut | Where-Object { $_ -match '\S' } | Select-Object -First 1) -replace "`r|`n", ''
                 Add-TestResult -Category 'SSH' -TestName $cl.cluster -Status 'Fail' -Message "Exit $ec : $errLine" -DurationMs $sw.ElapsedMilliseconds
             }
         } catch {
@@ -1287,15 +1290,15 @@ if ($SkipConnectivity) {
     Add-TestResult -Category 'ClusterOps' -TestName 'All tests' -Status 'Skip' -Message 'Config not loaded'
 } else {
     # Resolve target clusters (supports -Cluster filter)
-    $targetClusters = if ($Cluster) {
+    $targetClusters = @(if ($clusterFilter) {
         $global:ONTAP_Clusters | Where-Object {
-            $_.cluster -eq $Cluster -or $_.Alias -eq $Cluster
+            $_.cluster -eq $clusterFilter -or $_.Alias -eq $clusterFilter
         }
-    } else { $global:ONTAP_Clusters }
+    } else { $global:ONTAP_Clusters })
 
-    if ($Cluster -and $targetClusters.Count -eq 0) {
+    if ($clusterFilter -and $targetClusters.Count -eq 0) {
         Add-TestResult -Category 'ClusterOps' -TestName 'Cluster filter' -Status 'Warn' `
-            -Message "Cluster '$Cluster' not found in config.json — skipping operational checks"
+            -Message "Cluster '$clusterFilter' not found in config.json — skipping operational checks"
     }
 
     foreach ($cl in $targetClusters) {
@@ -1496,18 +1499,23 @@ if ($SkipConnectivity) {
         Write-Host "  ── Cluster Faults ──" -ForegroundColor White
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
-            $faultOut, $rc = Invoke-ClusterSsh -Host_ $sshHost -Cmd 'system health alert show -fields node,monitor,condition,severity'
+            $faultOut, $rc = Invoke-ClusterSsh -Host_ $sshHost -Cmd 'system health alert show -fields node,monitor,alert-id,perceived-severity'
             $sw.Stop()
-            $faultLines = $faultOut | Where-Object { $_ -match '^\s*\S+\s+\S+\s+' -and $_ -notmatch '^Node|^---' }
-            if ($faultLines.Count -eq 0) {
+            $faultCmdError = $faultOut | Where-Object { $_ -match '^Error:' } | Select-Object -First 1
+            $faultLines = @(Get-OntapDataLines $faultOut | Where-Object { $_ -match '\S' -and $_ -notmatch 'entries were displayed' })
+            if ($faultCmdError) {
+                Add-TestResult -Category 'ClusterFaults' -TestName $clLabel -Status 'Warn' `
+                    -Message "Command rejected: $faultCmdError" -DurationMs $sw.ElapsedMilliseconds
+            } elseif ($faultLines.Count -eq 0) {
                 Add-TestResult -Category 'ClusterFaults' -TestName $clLabel -Status 'Pass' `
                     -Message 'No active health alerts' -DurationMs $sw.ElapsedMilliseconds
             } else {
                 $sevCounts = @{}
                 foreach ($fl in $faultLines) {
-                    if ($fl -match '(critical|error|warning|notice)') { $sevCounts[$Matches[1]] = ($sevCounts[$Matches[1]] ?? 0) + 1 }
+                    $sev = if ($fl -match '\b(fatal|critical|major|minor|degraded|information|other|unknown)\s*$') { $Matches[1].ToLower() } else { 'unknown' }
+                    $sevCounts[$sev] = ($sevCounts[$sev] ?? 0) + 1
                 }
-                $hasCritical = $sevCounts['critical'] -gt 0 -or $sevCounts['error'] -gt 0
+                $hasCritical = $sevCounts['fatal'] -gt 0 -or $sevCounts['critical'] -gt 0 -or $sevCounts['major'] -gt 0
                 $status  = if ($hasCritical) { 'Fail' } else { 'Warn' }
                 $summary = ($sevCounts.GetEnumerator() | ForEach-Object { "$($_.Value) $($_.Key)" }) -join ', '
                 Add-TestResult -Category 'ClusterFaults' -TestName $clLabel -Status $status `
@@ -1524,7 +1532,7 @@ if ($SkipConnectivity) {
         try {
             $storErrOut, $rc = Invoke-ClusterSsh -Host_ $sshHost -Cmd 'storage errors show'
             $sw.Stop()
-            $storErrLines = $storErrOut | Where-Object { $_ -match '\S' -and $_ -notmatch '^There are no|^\s*$|^Storage errors' }
+            $storErrLines = $storErrOut | Where-Object { $_ -match '\S' -and $_ -notmatch '^There are no|^This table is currently empty|^\s*$|^Storage errors' }
             if ($storErrLines.Count -eq 0) {
                 Add-TestResult -Category 'StorageErrors' -TestName $clLabel -Status 'Pass' `
                     -Message 'No storage errors' -DurationMs $sw.ElapsedMilliseconds
