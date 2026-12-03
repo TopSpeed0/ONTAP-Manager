@@ -110,7 +110,7 @@ Load-Config.ps1              # Central config loader — auto-generates function
 Start-Docs.ps1               # One-liner: Python check + docs server + config load
 profile1.ps1                 # Workspace profile — modules + dot-sources Load-Config
 .github/
-  agents/                    # Custom Copilot agents (@sanitizer, etc.)
+  agents/                    # Custom Copilot agents (@case-sanitizer)
   Netapp Cases/              # Curated NetApp support case summaries (KB)
   skills/                    # Domain skills loaded by the agent
 ansible/
@@ -157,11 +157,17 @@ Custom agents live in [.github/agents/](.github/agents/) and appear in the VS Co
 
 | Agent | Description | Example |
 |-------|-------------|---------|
-| `@sanitizer` | Scrub sensitive data from files for the public repo | `@sanitizer clean scripts/quota/Clusters Quota Policy Manger.ps1` |
-| `@documenter` | Audit & enhance docs for a script across README, copilot-instructions, and skills | `@documenter scripts/disk/sas-diag.ps1` |
 | `@case-sanitizer` | Convert personal NetApp cases to generic KnownIssues articles | `@case-sanitizer all` |
 
-`@sanitizer` scans a file for hardcoded cluster names, IPs, FQDNs, personal paths, and credentials (cross-referencing `config.json`), replaces them with generic `<placeholder>` patterns, then updates README, copilot-instructions, and skill files if they reference the changed content. Finishes with a verification grep.
+### Leak check before publishing
+
+This repository is public. `scripts/testing/Test-PublicLeak.ps1` reads the real cluster, SVM, host, share, user and domain names and IPs from the gitignored files (`config.json`, `Config_*.json`, `credentials/credentials.json`, plus extra words in `leak-terms-local.txt`) and searches the published content for them. It exits 1 on any hit and never prints secret values.
+
+```powershell
+.\scripts\testing\Test-PublicLeak.ps1 -Staged    # before git commit
+.\scripts\testing\Test-PublicLeak.ps1            # all tracked files
+.\scripts\testing\Test-PublicLeak.ps1 -History   # everything already on GitHub
+```
 
 ## Scripts
 

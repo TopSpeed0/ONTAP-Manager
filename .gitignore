@@ -135,3 +135,4 @@ exports/
 *.7z
 *.bak
 *.tmp
+*.stackdump

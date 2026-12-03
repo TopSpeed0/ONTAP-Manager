@@ -37,6 +37,14 @@ Shared always-on instructions for GitHub Copilot in VS Code and Claude Code. Use
 - Read the matching project skill before acting on DFS, iSCSI, NDMP, networking, quotas, S3, share migration, SnapMirror, snapshots, SVMs, SVM-DR, or volume management.
 - Share migration, snapshot comparison, and DFS cleanup have dedicated runbooks and offline tests. Do not replace their scoped instructions with generic procedures.
 
+## Public Repository and Internal Knowledge
+
+- This repository is public: GitHub `main` is the only branch and `origin` the only remote. Everything committed, including commit messages, is published.
+- Internal knowledge lives only in gitignored files, and `.gitignore` is their list. Read them for context: `config.json`, `Config_*.json`, `credentials/credentials.json`, `.github/Netapp Cases/`, `**/NOTES-local.md`, `.github/session-log-*.md`, `PROJECT-DIGEST.md`, the site playbooks in `ansible/s3-bucket-provision/`, and the `exports/`, `logs/`, `reports/` and `runs/` output folders.
+- Never copy their real values (cluster, SVM, host, share, user, domain, site names, IPs, paths) into tracked files such as `README.MD`, `SKILL.md`, `.github/skills/**`, `KnownIssues/`, this file, scripts or templates. Use placeholders such as `<cluster>`, `<svm>`, `<s3-user>`, `10.x.x.x`. Keep a real-value companion in a `NOTES-local.md` beside the skill, and turn raw cases into `KnownIssues/` with `@case-sanitizer`.
+- Before every commit run `.\scripts\testing\Test-PublicLeak.ps1 -Staged`, and run it without switches after editing docs. It reads the real values from the gitignored files, plus extra words from `leak-terms-local.txt`, and exits 1 on any hit. Fix every hit before pushing; add new site or project names to `leak-terms-local.txt`.
+- A new file that holds real data must match a `.gitignore` rule before it is created; check with `git check-ignore -v <path>`. Keep one copy in the workspace root. Claude Code worktrees under `.claude/worktrees/` contain no gitignored files, so run cluster work and save local data from the workspace root.
+
 ## Safety Rules
 
 1. Default to read-only discovery. Before any state-changing ONTAP operation, show the plan and exact commands.
