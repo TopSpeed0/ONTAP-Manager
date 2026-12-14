@@ -1,6 +1,6 @@
 ---
 name: ontap-cluster-info
-description: 'Gather and display NetApp ONTAP cluster information. Use when: cluster health check, show cluster status, list volumes, list aggregates, list LIFs, list SVMs, cluster inventory, node status, disk info, network info, show ports, show interfaces, SAS diagnostics, shelf health, disk paths, single-path disks, broken disks, storage errors. Quick reconnaissance of cluster state.'
+description: 'Gather and display NetApp ONTAP cluster information. Use when: cluster health check, show cluster status, list volumes, list aggregates, list LIFs, list SVMs, cluster inventory, node status, disk info, network info, show ports, show interfaces, SAS diagnostics, shelf health, disk paths, single-path disks, broken disks, storage errors, list files in a volume, browse directories, list directory contents, what is in this volume or share, find a file in a volume, list qtrees, volume explore, file-directory show, Read-NcDirectory, REST files endpoint. Quick reconnaissance of cluster state.'
 argument-hint: 'Specify what info to gather (e.g., volumes, LIFs, aggregates, SVMs)'
 ---
 
@@ -21,6 +21,13 @@ argument-hint: 'Specify what info to gather (e.g., volumes, LIFs, aggregates, SV
 - Storage hierarchy: Cluster → Nodes → Aggregates → Volumes → LUNs/Files
 - Protocols: NFS, SMB/CIFS, iSCSI, FC, NVMe, S3
 - For detailed reference, see [ONTAP 9 Cluster Reference](./references/cluster-ontap-reference.md)
+- **Listing files or browsing directories inside a volume** — read
+  [Browse files and directories](./references/ontap-browse-files-and-directories.md) first.
+  There is no `ls` at admin privilege: `vserver security file-directory show -path /<junction>/*`
+  walks the **whole subtree** at every depth, and the only true single-level listing is the REST
+  endpoint `GET /api/storage/volumes/{uuid}/files/{path}`. The reference also flags that
+  `volume explore` is **not** confirmed read-only, and names three `Get-Nc*` cmdlets in common
+  circulation that do not exist.
 
 ## Procedure
 
